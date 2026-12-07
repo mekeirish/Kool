@@ -2144,13 +2144,12 @@ function pushActiveLogo(url) { return enqueueCloudWrite(() => db.ref('cloud_koul
 function logAdminEvent(type, details) {
   const now = new Date();
   const entry = { type, details, time: String(now.getHours()).padStart(2,'0')+':'+String(now.getMinutes()).padStart(2,'0'), date: now.toLocaleDateString() };
+  // Visiteur non connecté : le Worker journalise lui-même ses actions (commande, annulation, notes)
+  if (!auth.currentUser) return;
   adminHistory.unshift(entry);
   if (adminHistory.length > 200) adminHistory.length = 200;
-  // Ajout ciblé : on ajoute l'entrée au journal du cloud, plafonné à 200 entrées
-  enqueueCloudWrite(() => db.ref('cloud_koul/adminHistory').transaction(current => {
-    const list = Array.isArray(current) ? current : (current ? Object.values(current) : []);
-    return [entry, ...list].slice(0, 200);
-  }));
+  // Le journal n'est plus écrit directement : le Worker vérifie le compte puis ajoute l'entrée (plafond 200)
+  callWorker('/log', { type, details }, true).catch(console.error);
 }
 function logResEvent(res, status, order) {
   order = order || {};
@@ -3643,20 +3642,31 @@ async function confirmClientOrder() {
     const pinUsed = clientTempPin;
     setNotif("ENVOI DE LA COMMANDE...");
 
-    const result = await callWorker('/order', {
+    const orderPayload = {
       resId: currentRes.id,
       client: clientName,
       tel: clientTel,
       address: clientAddress,
-      lat: position.lat,
-      lng: position.lng,
       mode: orderMode,
       pin: pinUsed,
       items: itemsArray.map(i => ({ id: i.id, qte: i.qte }))
+    };
+    // Même commande renvoyée (après un délai dépassé) = même identifiant : le Worker ne la crée pas deux fois
+    const orderSig = JSON.stringify(orderPayload);
+    if (!pendingOrderRequest || pendingOrderRequest.sig !== orderSig) {
+      pendingOrderRequest = { sig: orderSig, id: newRequestId() };
+    }
+    const result = await callWorker('/order', {
+      ...orderPayload,
+      lat: position.lat,
+      lng: position.lng,
+      requestId: pendingOrderRequest.id
     });
 
     if (!result || !result.ok) {
       const errCode = result && result.error;
+      // Refus définitif : le prochain essai sera une nouvelle commande. Erreur serveur ou réseau : on garde l'identifiant.
+      if (errCode && errCode !== 'server' && errCode !== 'pending') pendingOrderRequest = null;
       const msgs = {
         stock: "⚠️ Stock insuffisant pour : " + ((result && result.plat) || ''),
         closed: "RESTAURANT INDISPONIBLE POUR LE MOMENT",
@@ -3664,6 +3674,7 @@ async function confirmClientOrder() {
         plat: "⚠️ Un plat de votre panier n'est plus disponible.",
         address: "⚠️ Adresse requise (géolocalisation indisponible)",
         server: "ERREUR SERVEUR, RÉESSAYEZ",
+        pending: "COMMANDE EN COURS DE TRAITEMENT, PATIENTEZ...",
         forbidden: "ACTION NON AUTORISÉE",
         db_read: "⚠️ Serveur ne peut pas lire la base (erreur de config)",
         db_error: "⚠️ Erreur base de données côté serveur"
@@ -3673,12 +3684,12 @@ async function confirmClientOrder() {
       return;
     }
 
+    pendingOrderRequest = null;
     const order = { ...result.order, pin: pinUsed };
     clientOrderTracking.push({ orderId: order.id, resId: currentRes.id, pin: pinUsed, clientName });
     localStorage.setItem('koul_client_tracking', JSON.stringify(clientOrderTracking));
     watchClientOrders();
     document.getElementById('client-secret-code-display').innerText = "CODE: " + pinUsed;
-    logResEvent(currentRes, "NOUVELLE COMMANDE", order);
     saveClientOrderHistory(order, currentRes);
     saveClientProfile();
     setNotif("COMMANDE RÉUSSIE");
@@ -3808,7 +3819,6 @@ function openOrderDetailModal() {
           openOrderDetailModal();
           return;
         }
-        logResEvent(r, "COMMANDE ANNULÉE PAR LE CLIENT", res.order);
         clearClientOrderTracking(orderId);
         setNotif("COMMANDE ANNULÉE");
         updateClientOrderStatus();
@@ -4016,7 +4026,6 @@ function cancelClientOrder() {
         updateClientOrderStatus();
         return;
       }
-      logResEvent(r, "COMMANDE ANNULÉE PAR LE CLIENT", res.order);
       clearClientOrderTracking(orderId);
       closeOrderDetailModal();
       setNotif("COMMANDE ANNULÉE");
@@ -4054,7 +4063,6 @@ function confirmOrderReceived(orderId) {
     haptic('error');
     return;
   }
-  logResEvent(r, "COMMANDE RÉCUPÉRÉE (CONFIRMÉE PAR LE CLIENT)", o);
   // La commande disparaît aussitôt de la liste du restaurant (sans attendre la notation)
   removeRatedOrder(r.id, o.id);
   maybeTriggerDeliveryConfetti(o.id);
@@ -4093,6 +4101,7 @@ function watchClientOrders() {
   });
   clientOrderTracking.forEach(entry => {
     const id = String(entry.orderId);
+    rememberOrderPin(entry.orderId, entry.pin);
     if (clientOrderListeners[id]) return;
     const ref = orderRef(entry.resId, entry.orderId);
     const handler = snap => { clientOrdersCache[id] = snap.val(); updateClientOrderStatus(); };
@@ -4909,39 +4918,68 @@ function openRatingModal(restaurant, livreur) {
   else { livSection.style.display = 'none'; }
 }
 
+// Termine la commande côté serveur (suppression, ou retrait confirmé). Le code secret est vérifié par le Worker.
 function removeRatedOrder(resId, orderId) {
-  orderRef(resId, orderId).remove().catch(console.error);
+  return finishOrder(resId, orderId, null);
+}
+// ratings = { resto, liv } (notes de 1 à 5) ou null pour terminer sans noter
+function finishOrder(resId, orderId, ratings) {
+  const pin = getOrderPin(orderId);
+  if (!pin) return Promise.resolve({ ok: false, error: 'no_pin' });
+  const body = { resId: Number(resId), orderId: Number(orderId), pin };
+  if (ratings) {
+    body.resto = ratings.resto;
+    body.liv = ratings.liv;
+  }
+  return callWorker('/finish', body, false).then(r => {
+    // Commande terminée (ou code définitivement refusé) : le code n'est plus utile
+    const finalErr = r && ['not_found', 'locked', 'bad_pin'].includes(r.error);
+    if ((r && r.ok && r.done !== 'pickup') || finalErr) forgetOrderPin(orderId);
+    return r;
+  });
+}
+// Codes secrets des commandes, gardés jusqu'à la fin (notation comprise)
+let orderPins = {};
+try { orderPins = JSON.parse(localStorage.getItem('koul_order_pins') || '{}') || {}; } catch (e) { orderPins = {}; }
+function rememberOrderPin(orderId, pin) {
+  if (orderId == null || !pin) return;
+  const key = String(orderId);
+  if (orderPins[key] === pin) return;
+  orderPins[key] = pin;
+  const keys = Object.keys(orderPins);
+  if (keys.length > 50) delete orderPins[keys[0]];
+  try { localStorage.setItem('koul_order_pins', JSON.stringify(orderPins)); } catch (e) {}
+}
+function getOrderPin(orderId) {
+  const key = String(orderId);
+  if (orderPins[key]) return orderPins[key];
+  const t = clientOrderTracking.find(e => String(e.orderId) === key);
+  return t ? t.pin : null;
+}
+function forgetOrderPin(orderId) {
+  delete orderPins[String(orderId)];
+  try { localStorage.setItem('koul_order_pins', JSON.stringify(orderPins)); } catch (e) {}
+}
+// Commande en cours d'envoi : { sig, id } — même identifiant tant que la commande n'a pas abouti
+let pendingOrderRequest = null;
+function newRequestId() {
+  if (window.crypto && crypto.randomUUID) return crypto.randomUUID();
+  const a = new Uint32Array(4);
+  crypto.getRandomValues(a);
+  return Array.from(a, n => n.toString(16).padStart(8, '0')).join('');
 }
 function submitRatings() {
   const restoStar = document.querySelector('#resto-stars input:checked');
   const livStar = document.querySelector('#liv-stars input:checked');
   if (!restoStar) { setNotif("⚠️ Veuillez noter le restaurant"); haptic('error'); return; }
   const restoVal = parseInt(restoStar.value);
-  if (pendingRatingResto) {
-    const resId = pendingRatingResto.id;
-    if (restaurants.some(r => Number(r.id) === Number(resId))) {
-      resRef(resId).child('ratings').transaction(current => {
-        const list = toList(current);
-        return [...list, restoVal];
-      }).catch(console.error);
-    }
-    logAdminEvent("CLIENT", `Note de ${restoVal}/5 au restaurant ${pendingRatingResto.name}`);
-  }
-  if (pendingRatingLiv && livStar) {
-    const livVal = parseInt(livStar.value);
-    const livId = pendingRatingLiv.id;
-    if (livreurs.some(l => Number(l.id) === Number(livId))) {
-      livRef(livId).child('ratings').transaction(current => {
-        const list = toList(current);
-        return [...list, livVal];
-      }).catch(console.error);
-    }
-    logAdminEvent("CLIENT", `Note de ${livVal}/5 au livreur ${pendingRatingLiv.name}`);
-  }
+  // Notes envoyées au Worker : code secret vérifié, une seule notation par commande
+  const ratingPayload = { resto: pendingRatingResto ? restoVal : null, liv: null };
+  if (pendingRatingLiv && livStar) ratingPayload.liv = parseInt(livStar.value);
   haptic('success');
   setNotif("🎉 Merci pour vos notes !");
   if (pendingRatingResto && pendingOrderForRating) {
-    removeRatedOrder(pendingRatingResto.id, pendingOrderForRating.id);
+    finishOrder(pendingRatingResto.id, pendingOrderForRating.id, ratingPayload);
   }
   pendingRatingResto = null; pendingRatingLiv = null; pendingOrderForRating = null;
   closeRatingModal();
