@@ -1682,6 +1682,7 @@ function normalizeLiv(l) {
   if (!l) return l;
   l.history = toList(l.history);
   l.ratings = toList(l.ratings);
+  if (l.tel == null && privateLivTels[l.id] != null) l.tel = privateLivTels[l.id];
   return l;
 }
 // Distance en km entre deux points (lat/lng en degrés)
@@ -1994,6 +1995,7 @@ function openUserSpace() {
     renderLogoGallery();
     renderReglements();
     loadAdminUsers();
+    startAdminHistoryWatch();
   } else if (role === 'restaurant') {
     const restoId = data.restoId;
     const r = restaurants.find(x => Number(x.id) === Number(restoId));
@@ -2018,6 +2020,7 @@ function openUserSpace() {
       return;
     }
     currentLivreur = l;
+    loadOwnLivreurTel();
     showSection('view-livreur-space');
     document.getElementById('liv-name').innerText = l.name;
     startLivreurOrdersWatch();
@@ -2027,6 +2030,17 @@ function openUserSpace() {
     setNotif("⚠️ Rôle inconnu.");
     auth.signOut();
   }
+}
+// Journal admin : n'est lu que par l'admin connecté, jamais par les visiteurs
+let adminHistoryWatchStarted = false;
+function startAdminHistoryWatch() {
+  if (adminHistoryWatchStarted) return;
+  adminHistoryWatchStarted = true;
+  db.ref('cloud_koul/adminHistory').on('value', snap => {
+    const data = snap.val();
+    adminHistory = data ? (Array.isArray(data) ? data : Object.values(data)) : [];
+    if (document.getElementById('view-admin-space').classList.contains('active')) renderAdminHistory();
+  }, err => handleFirebaseError(err, 'adminHistory'));
 }
 
 // Écouteur d'état d'authentification
@@ -2131,10 +2145,11 @@ function logAdminEvent(type, details) {
   const now = new Date();
   const entry = { type, details, time: String(now.getHours()).padStart(2,'0')+':'+String(now.getMinutes()).padStart(2,'0'), date: now.toLocaleDateString() };
   adminHistory.unshift(entry);
-  // Ajout ciblé : on ajoute l'entrée au journal du cloud, sans réécrire la copie locale
+  if (adminHistory.length > 200) adminHistory.length = 200;
+  // Ajout ciblé : on ajoute l'entrée au journal du cloud, plafonné à 200 entrées
   enqueueCloudWrite(() => db.ref('cloud_koul/adminHistory').transaction(current => {
     const list = Array.isArray(current) ? current : (current ? Object.values(current) : []);
-    return [entry, ...list];
+    return [entry, ...list].slice(0, 200);
   }));
 }
 function logResEvent(res, status, order) {
@@ -2172,11 +2187,6 @@ function bindCloudListeners() {
     onLivreursUpdated();
   }, err => handleFirebaseError(err, 'livreurs'));
 
-  db.ref('cloud_koul/adminHistory').on('value', snap => {
-    const data = snap.val();
-    adminHistory = data ? (Array.isArray(data) ? data : Object.values(data)) : [];
-    if (document.getElementById('view-admin-space').classList.contains('active')) renderAdminHistory();
-  }, err => handleFirebaseError(err, 'adminHistory'));
 
   db.ref('cloud_koul/promoMessage').on('value', snap => {
     promoMessage = snap.val() || 'BIENVENUE';
@@ -2446,8 +2456,9 @@ function purgeDeliveredOrders(resId, orders) {
   const limit = Date.now() - 24 * 60 * 60 * 1000;
   (orders || []).forEach(o => {
     if (!o) return;
-    const old = (o.status === 'delivered' && (!o.deliveredAt || o.deliveredAt < limit))
-      || (o.status === 'rejected' && (!o.rejectedAt || o.rejectedAt < limit));
+    // Suppression seulement si l'horodatage existe et dépasse 24 h
+    const old = (o.status === 'delivered' && o.deliveredAt && o.deliveredAt < limit)
+      || (o.status === 'rejected' && o.rejectedAt && o.rejectedAt < limit);
     if (old) orderRef(resId, o.id).remove().catch(console.error);
   });
 }
@@ -2782,10 +2793,10 @@ async function adminCreateLiv() {
     const uid = data.localId;
 
     const expiry = dur ? Date.now() + (parseInt(dur) * 24 * 60 * 60 * 1000) : null;
+    // Le téléphone n'est plus stocké dans le nœud public livreurs : il part dans livreurTels (privé)
     const newLiv = {
       id: Date.now(),
       name: n,
-      tel: tel,
       expiry,
       img: imgUrl || '',
       history: [],
@@ -2801,6 +2812,10 @@ async function adminCreateLiv() {
       livreurId: newLiv.id,
       email: email
     });
+    if (tel) {
+      await db.ref(`cloud_koul/livreurTels/${uid}`).set(tel);
+      privateLivTels[newLiv.id] = tel;
+    }
     await loadAdminUsers();
 
     logAdminEvent("SYSTEM", `Livreur créé: ${n} - Compte: ${email} (UID: ${uid})`);
@@ -3227,10 +3242,48 @@ function loadAdminUsers() {
     });
     renderAdminResList();
     renderAdminLivList();
+    loadLivreurTels();
   }).catch(err => {
     console.error("Erreur lecture comptes:", err);
     setNotif("⚠️ Lecture des comptes impossible (vérifier les règles)");
   });
+}
+// Téléphones des livreurs : nœud privé (admin + propriétaire). Migre l'ancien champ public puis le retire.
+let privateLivTels = {};
+function loadLivreurTels() {
+  return db.ref('cloud_koul/livreurTels').once('value').then(snap => {
+    const tels = snap.val() || {};
+    livreurs.forEach(l => {
+      const acc = adminUsers['liv:' + l.id];
+      if (!acc) return;
+      const priv = tels[acc.uid];
+      if (l.tel && priv == null) {
+        enqueueCloudWrite(() => db.ref('cloud_koul/livreurTels/' + acc.uid).set(l.tel));
+      }
+      if (l.tel) {
+        enqueueCloudWrite(() => livRef(l.id).child('tel').remove());
+      }
+      if (priv != null) {
+        privateLivTels[l.id] = priv;
+        l.tel = priv;
+      } else if (l.tel) {
+        privateLivTels[l.id] = l.tel;
+      }
+    });
+    renderAdminLivList();
+  }).catch(err => console.error("Erreur lecture téléphones livreurs:", err));
+}
+// Le livreur connecté lit uniquement son propre téléphone (il sert à l'affichage côté client)
+function loadOwnLivreurTel() {
+  const uid = auth.currentUser && auth.currentUser.uid;
+  if (!uid || !currentLivreur) return Promise.resolve();
+  return db.ref('cloud_koul/livreurTels/' + uid).once('value').then(snap => {
+    const tel = snap.val();
+    if (tel != null && currentLivreur) {
+      currentLivreur.tel = tel;
+      privateLivTels[currentLivreur.id] = tel;
+    }
+  }).catch(err => console.error("Erreur lecture téléphone livreur:", err));
 }
 function saveAccountEmail(kind, id) {
   const acc = adminUsers[kind + ':' + id];
@@ -3442,7 +3495,13 @@ function saveEditLiv() {
     const old = l.name;
     const updates = {};
     if (newName) { l.name = newName; updates.name = newName; }
-    if (newTel) { l.tel = newTel; updates.tel = newTel; }
+    if (newTel) {
+      // Le téléphone ne va plus dans le nœud public : écriture dans livreurTels (privé)
+      l.tel = newTel;
+      privateLivTels[l.id] = newTel;
+      const acc = adminUsers['liv:' + l.id];
+      if (acc && acc.uid) enqueueCloudWrite(() => db.ref('cloud_koul/livreurTels/' + acc.uid).set(newTel));
+    }
     if (newDur) { l.expiry = Date.now() + (parseInt(newDur) * 24 * 60 * 60 * 1000); updates.expiry = l.expiry; }
     if (imgUrl !== undefined) { l.img = imgUrl; updates.img = imgUrl; }
     logAdminEvent("ADMIN", `Livreur modifié: ${old} → ${l.name}`);
@@ -5405,6 +5464,15 @@ function init() {
   if (!userPositionRequested) {
     requestUserPosition(() => { if (userPosition.lat != null) init(); });
   }
+  // Distances calculées une seule fois par rendu (et non à chaque comparaison)
+  const distCache = new Map();
+  if (userPosition.lat != null && userPosition.lng != null) {
+    restaurants.forEach(r => {
+      if (r.lat != null && r.lng != null) {
+        distCache.set(r.id, haversineDistance(userPosition.lat, userPosition.lng, r.lat, r.lng));
+      }
+    });
+  }
   // Tri : ouverts d'abord, puis par distance géo croissante
   const sortedRestos = [...restaurants].sort((a, b) => {
     const aAvail = isRestaurantAvailable(a) ? 0 : 1;
@@ -5414,8 +5482,7 @@ function init() {
       const aHas = a.lat != null && a.lng != null;
       const bHas = b.lat != null && b.lng != null;
       if (aHas && bHas) {
-        return haversineDistance(userPosition.lat, userPosition.lng, a.lat, a.lng)
-             - haversineDistance(userPosition.lat, userPosition.lng, b.lat, b.lng);
+        return distCache.get(a.id) - distCache.get(b.id);
       }
       if (aHas) return -1;
       if (bHas) return 1;
@@ -5424,9 +5491,7 @@ function init() {
   });
   // Évite de reconstruire (et de faire clignoter) la grille si rien d'affiché n'a changé
   const sig = sortedRestos.map(r => {
-    const d = (userPosition.lat != null && userPosition.lng != null && r.lat != null && r.lng != null)
-      ? haversineDistance(userPosition.lat, userPosition.lng, r.lat, r.lng).toFixed(2)
-      : '-';
+    const d = distCache.has(r.id) ? distCache.get(r.id).toFixed(2) : '-';
     return [r.id, r.name, r.img, calcAvg(r.ratings), isRestaurantAvailable(r), d].join('|');
   }).join('~');
   if (restaurants.length > 0 && sig === _resGridSig && grid.children.length > 0) return;
@@ -5760,6 +5825,8 @@ try {
   }
 }
 setupPushButton();
+// Ré-évalue l'ouverture des restos (date d'expiration) sans attendre un événement Firebase
+setInterval(() => { init(); }, 60000);
 </script>
 </body>
 </html>
